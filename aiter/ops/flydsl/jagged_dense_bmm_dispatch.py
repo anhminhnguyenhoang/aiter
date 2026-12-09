@@ -222,13 +222,15 @@ def _validate(C, A, B, BIAS, SEQ_OFFSETS, n_groups: int, stream) -> tuple[int, i
 
 
 def _auto_dense_grid(
-    L: int, n_groups: int, N: int, max_seq_len: int, device_index: int
+    L: int, n_groups: int, N: int, max_seq_len: int, device_index: int, *, arch: str
 ) -> bool:
     if max_seq_len <= BLOCK_M:
         return True
     dense_m = _grid_m(False, L, n_groups, max_seq_len)
     compact_m = _grid_m(True, L, n_groups, max_seq_len)
-    if 2 * compact_m > dense_m * n_groups:
+    dense_tiles = dense_m * n_groups
+    compact_limit = 7 * dense_tiles // 8 if arch == "gfx950" else dense_tiles // 2
+    if compact_m > compact_limit:
         return True
 
     n_blocks = N // BLOCK_N
@@ -281,8 +283,10 @@ def jagged_dense_bmm_dispatched(
             host sync, so the call can be captured in a graph.
         uniform_seqlen: ``True`` selects dense (even for unequal lengths);
             ``False`` selects compact. ``None`` (default) keeps the dense
-            shape limits and selects compact only if it fits and uses at most
-            half as many workgroups, based on host shapes and ``max_seq_len``.
+            shape limits and stays dense for one M tile. Otherwise it selects
+            compact only if it fits and the estimated workgroup count is at most
+            7/8 of the dense count on gfx950, or half on gfx942. The estimate
+            uses host shapes and ``max_seq_len``.
         xcd_c, xcd_w, block_k: Override the tuned config.
 
     Raises ``ValueError`` before launch, with C untouched, for a grid past
@@ -301,7 +305,7 @@ def jagged_dense_bmm_dispatched(
         raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
     if uniform_seqlen is None:
         uniform_seqlen = _auto_dense_grid(
-            A.shape[0], n_groups, output_n, max_seq_len, A.device.index
+            A.shape[0], n_groups, output_n, max_seq_len, A.device.index, arch=arch
         )
     cfg = resolve_config(
         n_groups=n_groups,
